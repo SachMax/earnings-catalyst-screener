@@ -1,107 +1,117 @@
+"""Mean of the latest four *observed* historical pre-earnings run-ups.
+
+Uses local earnings_history first and Yahoo earnings dates only as fallback.
+Historical run-up is close(T-2 calendar days) / close(T-14) - 1,
+using the last available trading-day close on or before each target.
+"""
+import math
 import sqlite3
-import pandas as pd
 from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
 import yfinance as yf
-import numpy as np
 
-conn = sqlite3.connect('data/universe.db')
-c = conn.cursor()
+ROOT = Path(__file__).resolve().parents[2]
+DB_PATH = ROOT / "data" / "universe.db"
+MIN_SAMPLES = 2
+MAX_EVENTS = 4
 
-c.execute("""
-    INSERT OR IGNORE INTO features (ticker, earnings_date)
-    SELECT ticker, earnings_date FROM earnings_calendar
-    WHERE earnings_date > date('now')
-""")
-conn.commit()
 
-try:
-    c.execute("ALTER TABLE features ADD COLUMN hist_runup_avg REAL;")
-except sqlite3.OperationalError:
-    pass   # column already exists
-
-today = date.today()
-df_ed = pd.read_sql(
-    "SELECT * FROM earnings_calendar WHERE earnings_date > ?",
-    conn,
-    params=(today.strftime("%Y-%m-%d"),),
-    parse_dates='earnings_date'
-)
-
-def get_close(df, target):
+def historical_events(conn, ticker, today):
+    dates = []
     try:
-        return df.loc[target, 'close']
-    except KeyError:
-        idx = df.index.get_indexer([target], method='ffill')[0]
-        return df.iloc[idx]['close']
+        dates = [r[0] for r in conn.execute(
+            "SELECT earnings_date FROM earnings_history WHERE ticker=?",
+            (ticker,)
+        ).fetchall()]
+    except sqlite3.OperationalError:
+        pass  # Some installations have not populated earnings_history yet.
+    parsed = pd.to_datetime(dates, errors="coerce", utc=True)
+    clean = sorted({v.date() for v in parsed if pd.notna(v) and v.date() < today})
+    if len(clean) >= MIN_SAMPLES:
+        return clean
 
-for index,row in df_ed.iterrows(): 
     try:
-        ticker = row['ticker']
-        ed_clean = row['earnings_date'].date()
-        df = pd.read_sql(f"SELECT * FROM price_history WHERE ticker='{ticker}' ORDER BY date", conn, parse_dates='date', index_col='date')
+        frame = yf.Ticker(ticker).earnings_dates
+        if frame is None or frame.empty:
+            return clean
+        other = pd.to_datetime(frame.index, errors="coerce", utc=True)
+        clean = sorted(set(clean) | {v.date() for v in other
+                                    if pd.notna(v) and v.date() < today})
+    except Exception as exc:
+        print(f"{ticker}: earnings-history fallback failed ({type(exc).__name__})")
+    return clean
 
-        if df.empty: 
-            print(f"no data in {ticker}, skipping...")
-            continue
 
-        try:
-            c.execute("SELECT runup FROM features WHERE ticker = ? and earnings_date = ?", (ticker, ed_clean.strftime("%Y-%m-%d")))
-            irow = c.fetchone()
-            if irow is None:
-                print(f"{ticker}: no pre-earnings run-up data")
-                continue
-            runup = irow[0]
-            if runup is None:
-                print(f"{ticker}: run-up data not found")
-                continue
-            
-            stock = yf.Ticker(ticker)
-            earnings_hist = stock.earnings_dates
-            if earnings_hist.empty or earnings_hist is None:
-                print(f"{ticker}: no earnings history data, skipping")
-                continue
-            earnings_hist.index = earnings_hist.index.tz_localize(None)
-            past_earnings = earnings_hist[earnings_hist.index <= pd.Timestamp(today)]
-            if len(past_earnings) < 2:
-                print(f"{ticker}: not enough past earnings, skipping")
-                continue
+def load_closes(conn, ticker):
+    frame = pd.read_sql_query(
+        "SELECT date, close FROM price_history WHERE ticker=? ORDER BY date",
+        conn, params=(ticker,), parse_dates=["date"]
+    )
+    if frame.empty:
+        return pd.Series(dtype=float)
+    frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
+    frame = frame.dropna(subset=["date", "close"])
+    frame = frame[frame["close"] > 0]
+    return frame.set_index("date")["close"].sort_index()
 
-            recent = past_earnings.sort_index().tail(4)
-            
-            historical_runup = []
-            for _,erow in recent.iterrows():
-                hist_date = erow.name.date()
-                d14 = hist_date - timedelta(days=14)
-                d2 = hist_date - timedelta(days=2)
 
-                last_available = df.index[-1].date()
-                if d14 < df.index[0].date() or d2 > last_available:
-                    continue
-                
-                try:
-                    close14 = get_close(df, d14)
-                    close2 = get_close(df, d2)
-                    if close14 and close2 != 0:
-                        historical_runup.append(((close2-close14)/close14)*100)
-                    else:
-                        continue
-                except Exception as t:
-                    print(f"{ticker}: error - {t}")
-                    continue
+def close_on_or_before(closes, target):
+    if closes.empty:
+        return None
+    pos = closes.index.searchsorted(pd.Timestamp(target), side="right") - 1
+    if pos < 0:
+        return None  # NEVER wrap around to the last row on an early date.
+    price = float(closes.iloc[pos])
+    return price if math.isfinite(price) and price > 0 else None
 
-        except Exception as o:
-            print(f"{ticker}: error -> {o}")
-            continue
 
-        if len(historical_runup) < 2:
-            print(f"{ticker}: not enough historical run‑up samples, skipping")
-            continue
-        past_runup_mean = round(float(np.mean(historical_runup)), 2)
-        print(f"{ticker}: past run-up mean = {past_runup_mean}%")
-    except Exception as e:
-        print(f"{ticker}: error -> {e}")
-        continue
-    c.execute("UPDATE features SET hist_runup_avg = ? WHERE ticker = ? AND earnings_date = ?",
-          (past_runup_mean, ticker, ed_clean.strftime("%Y-%m-%d")))
-    conn.commit()
-conn.close()
+def sample_runups(closes, earnings_dates):
+    results = []
+    for event in sorted(earnings_dates, reverse=True)[:MAX_EVENTS]:
+        start = close_on_or_before(closes, event - timedelta(days=14))
+        end = close_on_or_before(closes, event - timedelta(days=2))
+        if start is not None and end is not None:
+            results.append((end / start - 1.0) * 100.0)
+    return results
+
+
+def main():
+    today = date.today()
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        existing = {r[1] for r in conn.execute("PRAGMA table_info(features)")}
+        if "hist_runup_avg" not in existing:
+            conn.execute("ALTER TABLE features ADD COLUMN hist_runup_avg REAL")
+        conn.execute("""INSERT OR IGNORE INTO features (ticker, earnings_date)
+                        SELECT ticker, earnings_date FROM earnings_calendar
+                        WHERE earnings_date > ?""", (today.isoformat(),))
+        upcoming = conn.execute("""SELECT DISTINCT ticker, earnings_date
+                                   FROM earnings_calendar WHERE earnings_date > ?
+                                   ORDER BY earnings_date, ticker""",
+                                (today.isoformat(),)).fetchall()
+        cache = {}
+        available = 0
+        for ticker, event in upcoming:
+            if ticker not in cache:
+                closes = load_closes(conn, ticker)
+                history = historical_events(conn, ticker, today)
+                observations = sample_runups(closes, history)
+                cache[ticker] = (sum(observations) / len(observations)
+                                 if len(observations) >= MIN_SAMPLES else None)
+            value = cache[ticker]
+            if value is not None:
+                available += 1
+            conn.execute("""UPDATE features SET hist_runup_avg=?
+                            WHERE ticker=? AND earnings_date=?""",
+                         (round(value, 2) if value is not None else None,
+                          ticker, event))
+            print(f"{ticker}: historical mean run-up = "
+                  f"{round(value, 2) if value is not None else None}%")
+        conn.commit()
+        print(f"Historical run-up complete: {available}/{len(upcoming)} available")
+
+
+if __name__ == "__main__":
+    main()

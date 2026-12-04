@@ -1,113 +1,106 @@
+"""Compare historical average run-up with the current *complete* run-up.
+
+This script also refreshes features.runup so an archived experimental
+feature_runup.py is not required. If T-2 hasn't been reached, it stores NULL
+rather than a misleading partial run-up or stale seasonality flag.
+"""
+import math
 import sqlite3
-import pandas as pd
 from datetime import date, timedelta
-import yfinance as yf
-import numpy as np
+from pathlib import Path
 
-conn = sqlite3.connect('data/universe.db')
-c = conn.cursor()
+import pandas as pd
 
-c.execute("""
-    INSERT OR IGNORE INTO features (ticker, earnings_date)
-    SELECT ticker, earnings_date FROM earnings_calendar
-    WHERE earnings_date > date('now')
-""")
-conn.commit()
+ROOT = Path(__file__).resolve().parents[2]
+DB_PATH = ROOT / "data" / "universe.db"
 
-try:
-    c.execute("ALTER TABLE features ADD COLUMN seasonality_match INTEGER;")
-except sqlite3.OperationalError:
-    pass   # column already exists
 
-today = date.today()
-df_ed = pd.read_sql(
-    "SELECT * FROM earnings_calendar WHERE earnings_date > ?",
-    conn,
-    params=(today.strftime("%Y-%m-%d"),),
-    parse_dates='earnings_date'
-)
+def load_closes(conn, ticker):
+    frame = pd.read_sql_query(
+        "SELECT date, close FROM price_history WHERE ticker=? ORDER BY date",
+        conn, params=(ticker,), parse_dates=["date"]
+    )
+    if frame.empty:
+        return pd.Series(dtype=float)
+    frame["close"] = pd.to_numeric(frame["close"], errors="coerce")
+    frame = frame.dropna(subset=["date", "close"])
+    frame = frame[frame["close"] > 0]
+    return frame.set_index("date")["close"].sort_index()
 
-def get_close(df, target):
-    try:
-        return df.loc[target, 'close']
-    except KeyError:
-        idx = df.index.get_indexer([target], method='ffill')[0]
-        return df.iloc[idx]['close']
 
-for index,row in df_ed.iterrows(): 
-    try:
-        ticker = row['ticker']
-        ed_clean = row['earnings_date'].date()
-        df = pd.read_sql(f"SELECT * FROM price_history WHERE ticker='{ticker}' ORDER BY date", conn, parse_dates='date', index_col='date')
+def close_on_or_before(closes, target):
+    if closes.empty:
+        return None
+    pos = closes.index.searchsorted(pd.Timestamp(target), side="right") - 1
+    if pos < 0:
+        return None
+    value = float(closes.iloc[pos])
+    return value if math.isfinite(value) and value > 0 else None
 
-        if df.empty: 
-            print(f"no data in {ticker}, skipping...")
-            continue
 
-        try:
-            c.execute("SELECT runup FROM features WHERE ticker = ? and earnings_date = ?", (ticker, ed_clean.strftime("%Y-%m-%d")))
-            irow = c.fetchone()
-            if irow is None:
-                print(f"{ticker}: no pre-earnings run-up data")
-                continue
-            runup = irow[0]
-            if runup is None:
-                print(f"{ticker}: run-up data not found")
-                continue
-            
-            stock = yf.Ticker(ticker)
-            earnings_hist = stock.earnings_dates
-            if earnings_hist.empty or earnings_hist is None:
-                print(f"{ticker}: no earnings history data, skipping")
-                continue
-            earnings_hist.index = earnings_hist.index.tz_localize(None)
-            past_earnings = earnings_hist[earnings_hist.index <= pd.Timestamp(today)]
-            if len(past_earnings) < 2:
-                print(f"{ticker}: not enough past earnings, skipping")
-                continue
+def complete_runup(closes, event, today):
+    # No prediction-time look-ahead: T-2 must have passed.
+    endpoint = event - timedelta(days=2)
+    if endpoint >= today or closes.empty:
+        return None
+    # If the database isn't updated through a relevant recent session,
+    # the run-up would otherwise silently use an old close.
+    if closes.index[-1].date() < endpoint - timedelta(days=4):
+        return None
+    start = close_on_or_before(closes, event - timedelta(days=14))
+    end = close_on_or_before(closes, endpoint)
+    if start is None or end is None:
+        return None
+    return (end / start - 1.0) * 100.0
 
-            recent = past_earnings.sort_index().tail(4)
-            
-            historical_runup = []
-            for _,erow in recent.iterrows():
-                hist_date = erow.name.date()
-                d14 = hist_date - timedelta(days=14)
-                d2 = hist_date - timedelta(days=2)
 
-                last_available = df.index[-1].date()
-                if d14 < df.index[0].date() or d2 > last_available:
-                    continue
-                
-                try:
-                    close14 = get_close(df, d14)
-                    close2 = get_close(df, d2)
-                    if close14 and close2 != 0:
-                        historical_runup.append(((close2-close14)/close14)*100)
-                    else:
-                        continue
-                except Exception as t:
-                    print(f"{ticker}: error - {t}")
-                    continue
+def main():
+    today = date.today()
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        existing = {r[1] for r in conn.execute("PRAGMA table_info(features)")}
+        for col, kind in (("seasonality_match", "INTEGER"), ("runup", "REAL")):
+            if col not in existing:
+                conn.execute(f"ALTER TABLE features ADD COLUMN {col} {kind}")
+        conn.execute("""INSERT OR IGNORE INTO features (ticker, earnings_date)
+                        SELECT ticker, earnings_date FROM earnings_calendar
+                        WHERE earnings_date > ?""", (today.isoformat(),))
+        events = conn.execute("""SELECT f.ticker, f.earnings_date, f.hist_runup_avg
+                                 FROM features AS f JOIN earnings_calendar AS e
+                                   ON f.ticker=e.ticker AND f.earnings_date=e.earnings_date
+                                 WHERE f.earnings_date > ?
+                                 ORDER BY f.earnings_date, f.ticker""",
+                              (today.isoformat(),)).fetchall()
+        cache = {}
+        matched = 0
+        available = 0
+        for ticker, event_string, historic in events:
+            if ticker not in cache:
+                cache[ticker] = load_closes(conn, ticker)
+            current = complete_runup(cache[ticker], date.fromisoformat(event_string), today)
+            historic_value = None
+            try:
+                historic_value = float(historic)
+                if not math.isfinite(historic_value):
+                    historic_value = None
+            except (TypeError, ValueError, OverflowError):
+                pass
+            match = None
+            if current is not None and historic_value is not None:
+                match = int((current > 0 and historic_value > 0)
+                            or (current < 0 and historic_value < 0))
+                available += 1
+                matched += match
+            conn.execute("""UPDATE features SET runup=?, seasonality_match=?
+                            WHERE ticker=? AND earnings_date=?""",
+                         (round(current, 2) if current is not None else None,
+                          match, ticker, event_string))
+            print(f"{ticker}: runup={round(current, 2) if current is not None else None}, "
+                  f"hist_avg={historic_value}, match={match}")
+        conn.commit()
+        print(f"Seasonality complete: {available}/{len(events)} comparable, "
+              f"{matched} matched")
 
-        except Exception as o:
-            print(f"{ticker}: error -> {o}")
-            continue
-        run_up_value = 0 # if 1 = positive, elif 0 = negative
 
-        if len(historical_runup) < 2:
-            print(f"{ticker}: not enough historical run‑up samples, skipping")
-            continue
-        past_runup_mean = round(float(np.mean(historical_runup)), 2)
-        if (past_runup_mean > 0 and runup > 0) or (past_runup_mean < 0 and runup < 0):
-            run_up_value = 1
-            print(f"{ticker}: past run-up aligns with current run-up")
-        else:
-            run_up_value = 0
-            print(f"{ticker}: past run-up doesn't align with current run-up")
-    except Exception as e:
-        print(f"{ticker}: error -> {e}")
-        continue
-    c.execute("UPDATE features SET seasonality_match = ? WHERE ticker = ? AND earnings_date = ?",
-          (run_up_value, ticker, ed_clean.strftime("%Y-%m-%d")))
-    conn.commit()
-conn.close()
+if __name__ == "__main__":
+    main()

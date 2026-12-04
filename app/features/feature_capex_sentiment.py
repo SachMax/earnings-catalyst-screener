@@ -1,176 +1,203 @@
+"""Technology-sector SCS/capex screening features.
+
+Fixes yfinance multi-column XLK closes, timezone/array comparisons,
+missing upgrades, missing fundamentals and stale SCS database values.
+Original thresholds preserved: XLK < -3%, >=2 downgrades;
+monetisation evidence: revenue growth >20% or capex/revenue <5%;
+severe penalty: XLK < -5% and negative revenue growth.
+"""
+import math
 import sqlite3
-import pandas as pd
-from datetime import date, timedelta
-import yfinance as yf
 import time
+from datetime import date
+from pathlib import Path
 
-conn = sqlite3.connect('data/universe.db')
-c = conn.cursor()
+import numpy as np
+import pandas as pd
+import yfinance as yf
 
-c.execute("""
-    INSERT OR IGNORE INTO features (ticker, earnings_date)
-    SELECT ticker, earnings_date FROM earnings_calendar
-    WHERE earnings_date > date('now')
-""")
-conn.commit()
-
-try:
-    c.execute("ALTER TABLE features ADD COLUMN scs_market_punishing_capex INTEGER;")
-except sqlite3.OperationalError:
-    pass   # column already exists
-
-try:
-    c.execute("ALTER TABLE features ADD COLUMN scs_monetisation_evidence INTEGER;")
-except sqlite3.OperationalError:
-    pass   # column already exists
-
-try:
-    c.execute("ALTER TABLE features ADD COLUMN scs_conviction_penalty TEXT;")
-except sqlite3.OperationalError:
-    pass   # column already exists
-
-try:
-    c.execute("ALTER TABLE features ADD COLUMN scs_capex_trigger_active INTEGER;")
-except sqlite3.OperationalError:
-    pass   # column already exists
+ROOT = Path(__file__).resolve().parents[2]
+DB_PATH = ROOT / "data" / "universe.db"
+COLUMNS = {
+    "scs_market_punishing_capex": "INTEGER",
+    "scs_monetisation_evidence": "INTEGER",
+    "scs_conviction_penalty": "TEXT",
+    "scs_capex_trigger_active": "INTEGER",
+}
 
 
-today = date.today()
-df_ed = pd.read_sql(
-    "SELECT * FROM earnings_calendar WHERE earnings_date > ?",
-    conn,
-    params=(today.strftime("%Y-%m-%d"),),
-    parse_dates='earnings_date'
-)
-
-def rating_tier(grade):
-    grade_lower = str(grade).lower()
-    if grade_lower in ['buy','overweight','outperform']:
-        return 2   # bullish
-    elif grade_lower in ['hold','neutral','market perform','sector perform']:
-        return 1   # neutral
-    elif grade_lower in ['sell','underperform','underweight']:
-        return 0   # bearish
-    return 1  # unknown -> treat as neutral
-
-
-for index,row in df_ed.iterrows(): 
+def number(value):
     try:
-        ticker = row['ticker']
-        ed_clean = row['earnings_date'].date()
-        df = pd.read_sql(f"SELECT * FROM price_history WHERE ticker='{ticker}' ORDER BY date", conn, parse_dates='date', index_col='date')
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
 
-        if df.empty: 
-            print(f"no data in {ticker}, skipping...")
-            continue
-        market_punishing_val = None
-        monetisation = None
-        conviction_penalty = None
-        capex_trigger_active = None
 
-        try:
-            c.execute("SELECT sector FROM features WHERE ticker = ? and earnings_date = ?", (ticker, ed_clean.strftime("%Y-%m-%d")))
-            irow = c.fetchone()
-            if irow is None:
-                print(f"{ticker}: no sector data")
-                continue
-            sector = irow[0]
-            if sector is None or sector != "Technology":
-                print(f"{ticker}: not Technology (sector = {sector}), skipping SCS")
-                continue
-        except Exception as p:
-            print(f"{ticker}: error -> {p}")
-            continue
-        try:
-            c.execute("SELECT sector_relative_strength FROM features WHERE ticker = ? and earnings_date = ?", (ticker, ed_clean.strftime("%Y-%m-%d")))
-            erow = c.fetchone()
-            if erow is None:
-                print(f"{ticker}: no sector relative strength data")
-                continue
-            sector_rel_str = erow[0]
-            if sector_rel_str is None:
-                print(f"{ticker}: sector relative strength not found")
-                continue
-        except Exception as l:
-            print(f"{ticker}: error -> {l}")
-            continue
-        try:
-            etf_data = yf.download('XLK', period='5d', progress=False)
-            time.sleep(0.5)
-            if len(etf_data) < 2:
-                print(f"{ticker}: not enough trading data, skipping")
-                continue
+def rating_tier(value):
+    label = str(value).strip().lower()
+    if label in {"buy", "overweight", "outperform", "strong buy"}:
+        return 2
+    if label in {"hold", "neutral", "market perform", "sector perform"}:
+        return 1
+    if label in {"sell", "underperform", "underweight", "strong sell"}:
+        return 0
+    return None  # Unknown grades are NOT counted as downgrades.
 
-            etf_data_start    = etf_data['Close'].iloc[0]
-            etf_data_end      = etf_data['Close'].iloc[-1]
 
-            # Percentage returns
-            etf_return    = ((etf_data_end - etf_data_start) / etf_data_start) * 100
-            print(f"\n{ticker}:etf return = {etf_return}")
-        except Exception as o:
-            print(f"{ticker}: error -> {o}")
-            continue
+def sector_etf_return():
+    prices = yf.download("XLK", period="5d", auto_adjust=False,
+                         progress=False, threads=False)
+    if prices is None or prices.empty or "Close" not in prices:
+        return None
+    closes = prices["Close"]
+    if isinstance(closes, pd.DataFrame):  # New yfinance MultiIndex columns
+        closes = closes.iloc[:, 0]
+    closes = pd.to_numeric(closes, errors="coerce").dropna()
+    if len(closes) < 2:
+        return None
+    first, last = number(closes.iloc[0]), number(closes.iloc[-1])
+    if first is None or last is None or first <= 0 or last <= 0:
+        return None
+    return 100 * (last / first - 1)
 
-        try:
-            stock = yf.Ticker(ticker)
-            downgrades = stock.upgrades_downgrades
-            last2weeks = pd.Timestamp(today) - timedelta(days=14)
-            recent = downgrades[downgrades.index >= last2weeks]
-            time.sleep(0.5)
-            downgrade_count = 0
-            for _, rrow in recent.iterrows():
-                grade_from = rating_tier(rrow.get('FromGrade', ''))
-                grade_to = rating_tier(rrow.get('ToGrade', ''))
-                if grade_to < grade_from:
-                    downgrade_count += 1
-            print(f"{ticker}:downgrades count = {downgrade_count}\n")
-            market_punishing_val = 0
-            if etf_return.iloc[0] < -3.00 and downgrade_count >= 2:
-                market_punishing_val = 1 #TRUE since its negative
-            else:
-                market_punishing_val = 0
-            print(f"{ticker}: punished = {market_punishing_val}\n")
-        except Exception as op:
-            print(f"{ticker}: error -> {op}")
-            continue
 
-        try:
-            capex = stock.info.get('capitalExpenditures')
-            revGrowth = stock.info.get('revenueGrowth')
-            revenue = stock.info.get('totalRevenue')
-            downgrades = stock.upgrades_downgrades
-            monetisation = 0
-            if revGrowth is not None and revGrowth > 0.20:
-                monetisation = 1
-            elif capex is not None and revenue is not None and revenue > 0:
-                capex_ratio = capex / revenue
-                if capex_ratio < 0.05:  
-                    monetisation = 1
-            print(f"{ticker}:monetisation = {monetisation}\n")
-        except Exception as op:
-            print(f"{ticker}: error -> {op}")
-            continue
-        conviction_penalty = None
-        if market_punishing_val == 1 and monetisation == 0:
-            if etf_return < -5.0 and revGrowth < 0:
-                conviction_penalty = 'Skip'
-            else:
-                conviction_penalty = "Reduce"
+def last_two_weeks_downgrades(stock, today):
+    try:
+        table = stock.upgrades_downgrades
+    except Exception as exc:
+        print(f"analyst history unavailable ({type(exc).__name__})")
+        return None
+    if table is None:
+        return None
+    if table.empty:
+        return 0
+
+    # Convert via a Series, avoiding comparisons between object arrays
+    # and pandas Timestamps (seen in the original SUNE error).
+    dates = pd.to_datetime(pd.Series(list(table.index)),
+                           errors="coerce", utc=True)
+    if dates.isna().all():
+        return None
+    cutoff = pd.Timestamp(today, tz="UTC") - pd.Timedelta(days=14)
+    mask = ((dates >= cutoff) & dates.notna()).to_numpy(dtype=bool)
+    recent = table.iloc[np.flatnonzero(mask)]
+    count = 0
+    for _, row in recent.iterrows():
+        old = rating_tier(row.get("FromGrade"))
+        new = rating_tier(row.get("ToGrade"))
+        if old is not None and new is not None and new < old:
+            count += 1
+    return count
+
+
+def monetisation_data(stock):
+    try:
+        info = stock.info or {}
+    except Exception as exc:
+        print(f"fundamentals unavailable ({type(exc).__name__})")
+        return None, None
+    growth = number(info.get("revenueGrowth"))
+    capex = number(info.get("capitalExpenditures"))
+    revenue = number(info.get("totalRevenue"))
+    if growth is not None and growth > 0.20:
+        return 1, growth
+    if capex is not None and revenue is not None and revenue > 0:
+        # A negative capex often represents an outflow; compare magnitude.
+        return int(abs(capex) / revenue < 0.05), growth
+    return None, growth
+
+
+def scs_values(etf_return, downgrade_count, monetisation, revenue_growth):
+    if etf_return is None:
+        return None, monetisation, None, None
+    if etf_return >= -3.0:
+        punished = 0
+    elif downgrade_count is None:
+        punished = None
+    else:
+        punished = int(downgrade_count >= 2)
+
+    if punished is None or monetisation is None:
+        penalty = None  # Unknown, not "None" (= confirmed no penalty).
+    elif punished == 1 and monetisation == 0:
+        if etf_return < -5.0 and revenue_growth is None:
+            penalty = None  # Cannot determine severe-risk condition.
+        elif etf_return < -5.0 and revenue_growth < 0:
+            penalty = "Skip"
         else:
-            conviction_penalty = "None"
-        print(f"{ticker}:conviction penalty = {conviction_penalty}\n")
-        capex_trigger_active = 1 if conviction_penalty in ('Reduce', 'Skip') else 0
-        print(f"{ticker}:capex trigger active = {capex_trigger_active}\n")
-    except Exception as e:
-        print(f"{ticker}: error -> {e}")
-        continue
-    c.execute("UPDATE features SET scs_market_punishing_capex = ? WHERE ticker = ? AND earnings_date = ?",
-          (market_punishing_val, ticker, ed_clean.strftime("%Y-%m-%d")))
-    c.execute("UPDATE features SET scs_monetisation_evidence = ? WHERE ticker = ? AND earnings_date = ?",
-          (monetisation, ticker, ed_clean.strftime("%Y-%m-%d")))
-    c.execute("UPDATE features SET scs_conviction_penalty = ? WHERE ticker = ? AND earnings_date = ?",
-          (conviction_penalty, ticker, ed_clean.strftime("%Y-%m-%d")))
-    c.execute("UPDATE features SET scs_capex_trigger_active = ? WHERE ticker = ? AND earnings_date = ?",
-          (capex_trigger_active, ticker, ed_clean.strftime("%Y-%m-%d")))
-    conn.commit()
-conn.close()
+            penalty = "Reduce"
+    else:
+        penalty = "None"
+    trigger = None if penalty is None else int(penalty in {"Reduce", "Skip"})
+    return punished, monetisation, penalty, trigger
+
+
+def main():
+    today = date.today()
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        existing = {r[1] for r in conn.execute("PRAGMA table_info(features)")}
+        for name, dtype in COLUMNS.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE features ADD COLUMN {name} {dtype}")
+        conn.execute("""INSERT OR IGNORE INTO features (ticker, earnings_date)
+                        SELECT ticker, earnings_date FROM earnings_calendar
+                        WHERE earnings_date > ?""", (today.isoformat(),))
+        rows = conn.execute("""SELECT f.ticker, f.earnings_date, f.sector,
+                                        f.sector_relative_strength
+                                 FROM features AS f JOIN earnings_calendar AS e
+                                   ON f.ticker=e.ticker AND f.earnings_date=e.earnings_date
+                                 WHERE f.earnings_date > ?
+                                 ORDER BY f.earnings_date, f.ticker""",
+                            (today.isoformat(),)).fetchall()
+        tech_events = [r for r in rows if r[2] == "Technology"]
+        etf_return = None
+        if tech_events:
+            try:
+                etf_return = sector_etf_return()
+            except Exception as exc:
+                print(f"XLK request failed ({type(exc).__name__})")
+            print(f"XLK 5-session window return = {etf_return}")
+        # Restore missing/inapplicable values to SQL NULL rather than stale ones.
+        conn.executemany("""UPDATE features SET
+             scs_market_punishing_capex=NULL, scs_monetisation_evidence=NULL,
+             scs_conviction_penalty=NULL, scs_capex_trigger_active=NULL
+             WHERE ticker=? AND earnings_date=?""", [(t, d) for t, d, *_ in rows])
+        conn.commit()
+        cache = {}
+        for ticker, event, sector, sector_strength in rows:
+            if sector != "Technology":
+                print(f"{ticker}: sector={sector}; SCS not applicable")
+                continue
+            if sector_strength is None or etf_return is None:
+                print(f"{ticker}: sector strength or XLK return unavailable")
+                continue
+            if ticker not in cache:
+                try:
+                    stock = yf.Ticker(ticker)
+                    downgrades = last_two_weeks_downgrades(stock, today)
+                    monetisation, growth = monetisation_data(stock)
+                    cache[ticker] = (downgrades, monetisation, growth)
+                except Exception as exc:
+                    print(f"{ticker}: SCS source error ({type(exc).__name__})")
+                    cache[ticker] = (None, None, None)
+                time.sleep(0.2)
+            downgrade_count, monetisation, growth = cache[ticker]
+            punished, monetisation, penalty, triggered = scs_values(
+                etf_return, downgrade_count, monetisation, growth
+            )
+            conn.execute("""UPDATE features SET
+                 scs_market_punishing_capex=?, scs_monetisation_evidence=?,
+                 scs_conviction_penalty=?, scs_capex_trigger_active=?
+                 WHERE ticker=? AND earnings_date=?""",
+                 (punished, monetisation, penalty, triggered, ticker, event))
+            print(f"{ticker}: downgrades={downgrade_count}, punished={punished}, "
+                  f"monetisation={monetisation}, penalty={penalty}, "
+                  f"trigger={triggered}")
+        conn.commit()
+        print(f"SCS complete: {len(rows)} events, {len(tech_events)} Technology")
+
+
+if __name__ == "__main__":
+    main()

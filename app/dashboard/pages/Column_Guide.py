@@ -21,12 +21,10 @@ st.markdown("""
 
 st.info(
     "The dashboard is refreshed daily via an automated pipeline. "
-    "The underlying framework is documented in the provided SSRN preprint link."
 )
 
 st.divider()
 st.markdown(
     "Built by Sachio Maximilliano Johan · "
     "[GitHub](https://github.com/SachMax) · "
-    "[SSRN Preprint](https://papers.ssrn.com/abstract=7009759)"
 )

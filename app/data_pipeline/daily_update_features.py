@@ -30,7 +30,7 @@ columns = [
     ('pct_surge', 'REAL'), ('pullback_bounce_count', 'INTEGER'),
     ('avg_pullback_depth', 'REAL'), ('past_pullback_bounce', 'TEXT'),
     ('post_earnings_drift', 'REAL'),
-    ('guidance_valid', 'INTEGER'),
+    ('guidance_valid', 'INTEGER'), ('guidance_bert_raise_prob', 'REAL'),
     ('sue', 'REAL'), ('hist_runup_avg', 'REAL'),
     ('seasonality_match', 'INTEGER'), ('pct_from_52w_low', 'REAL'),
     ('eps_streak', 'INTEGER'), ('revenue_streak', 'INTEGER'),
@@ -61,52 +61,31 @@ columns = [
     ('high_vol_regime', 'INTEGER'),
 ]
 
+existing = {row[1] for row in c.execute("PRAGMA table_info(ml_dataset)")}
 for col, col_type in columns:
-    try:
+    if col not in existing:
         c.execute(f"ALTER TABLE ml_dataset ADD COLUMN {col} {col_type}")
-    except sqlite3.OperationalError:
-        pass
 conn.commit()
 
-# ---------------------------------------------------------------------------
-# 2. Insert new upcoming ticker/earnings_date pairs
-# ---------------------------------------------------------------------------
 today = date.today()
 cutoff = today + timedelta(days=7)
-
-upcoming = pd.read_sql("""
-    SELECT DISTINCT ticker, earnings_date
-    FROM earnings_calendar
-    WHERE earnings_date BETWEEN date('now') AND ?
-""", conn, params=(cutoff.strftime("%Y-%m-%d"),), parse_dates=['earnings_date'])
-
-for _, cal_row in upcoming.iterrows():
-    try:
-        c.execute("""
-            INSERT OR IGNORE INTO ml_dataset (ticker, earnings_date)
-            VALUES (?, ?)
-        """, (cal_row['ticker'], cal_row['earnings_date'].strftime('%Y-%m-%d')))
-    except:
-        pass
-conn.commit()
-
-# ---------------------------------------------------------------------------
-# 3. Load rows that still need features (upcoming window)
-# ---------------------------------------------------------------------------
+window = (today.isoformat(), cutoff.isoformat())
+with conn:
+    c.execute("""
+        INSERT OR IGNORE INTO ml_dataset (ticker, earnings_date)
+        SELECT ticker, earnings_date FROM earnings_calendar
+        WHERE earnings_date > ? AND earnings_date <= ?
+    """, window)
 df = pd.read_sql("""
-    SELECT ticker, earnings_date
-    FROM ml_dataset
-    WHERE earnings_date BETWEEN date('now') AND ?
-    ORDER BY earnings_date, ticker
-""", conn,
-    params=(cutoff.strftime("%Y-%m-%d"),),
-    parse_dates=['earnings_date']
-)
+    SELECT m.ticker, m.earnings_date
+    FROM ml_dataset m JOIN earnings_calendar cal USING (ticker, earnings_date)
+    WHERE m.earnings_date > ? AND m.earnings_date <= ?
+    ORDER BY m.earnings_date, m.ticker
+""", conn, params=window, parse_dates=['earnings_date'])
 
 if df.empty:
-    print("No new rows to populate. Everything up to date.")
     conn.close()
-    exit()
+    raise SystemExit("No events to score in the seven-day calendar.")
 
 print(f"Populating features for {len(df)} upcoming events...")
 
@@ -126,12 +105,12 @@ for counter, (idx, row) in enumerate(df.iterrows(), 1):
             df_price = load_price_history(ticker)
             ed_series = load_earnings_dates(ticker)
             ticker_cache[ticker] = (df_price, ed_series)
-        except:
-            ticker_cache[ticker] = (pd.DataFrame(), pd.Series())
+        except Exception as exc:
+            raise RuntimeError(f"Could not load history for {ticker}") from exc
     df_price, ed_series = ticker_cache[ticker]
 
     if df_price.empty:
-        continue
+        raise RuntimeError(f"Missing price history for {ticker}")
 
     # ---- Compute all features ----
     curr     = current_earnings_quality(ticker, ed)

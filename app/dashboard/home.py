@@ -43,5 +43,4 @@ st.divider()
 st.markdown(
     "Built by Sachio Maximilliano Johan · "
     "[GitHub](https://github.com/SachMax) · "
-    "[SSRN Preprint](https://papers.ssrn.com/abstract=7009759)"
 )

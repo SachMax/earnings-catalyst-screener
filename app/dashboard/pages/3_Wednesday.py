@@ -24,10 +24,10 @@ def color_prob(val):
     color = 'green' if val > 0.35 else 'orange' if val > 0.25 else 'red'
     return f'color: {color}'
 
-st.title(f"Wednesday : {df['earnings_date'].iloc[0]}")
 if df.empty:
     st.title("Wednesday : No events")
 else:
+    st.title(f"Wednesday : {df['earnings_date'].iloc[0]}")
     display_df = df.drop(columns=['earnings_date'])
     styled_df = display_df.style.map(color_prob, subset=['predicted_win_prob'])
     st.dataframe(styled_df)
@@ -36,5 +36,4 @@ st.divider()
 st.markdown(
     "Built by Sachio Maximilliano Johan · "
     "[GitHub](https://github.com/SachMax) · "
-    "[SSRN Preprint](https://papers.ssrn.com/abstract=7009759)"
 )
